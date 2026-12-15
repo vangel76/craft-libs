@@ -281,6 +281,9 @@ pub struct DockGroupOutput {
     pub picked_document: Option<(PanelKey, u64)>,
     /// The panels and documents whose close button or middle click closed their tab this pass.
     pub closed_documents: Vec<(PanelKey, u64)>,
+    /// The panels and documents whose tab was dragged to a new place this pass, with that place among the panel's
+    /// documents.
+    pub moved_documents: Vec<(PanelKey, u64, usize)>,
     /// A context request on a tab (right click, the Menu key, Shift+F10): the group menu opened at the pointer.
     pub menu: Option<ContextMenuRequest<PanelKey>>,
     /// The dock row of the group menu that ran this pass: a Move Panel To target. The menu's command rows fire their
@@ -330,6 +333,7 @@ struct Reported {
     closed: Vec<PanelKey>,
     picked_document: Option<(PanelKey, u64)>,
     closed_documents: Vec<(PanelKey, u64)>,
+    moved_documents: Vec<(PanelKey, u64, usize)>,
     menu: Option<ContextMenuRequest<PanelKey>>,
     item: Option<GroupItem>,
     commands: Vec<DockCommands>,
@@ -644,6 +648,7 @@ impl<P: Clone + PartialEq + Debug + Hash + Send + Sync + 'static> Component for 
             closed,
             picked_document,
             closed_documents,
+            moved_documents,
             menu,
             item,
             commands,
@@ -660,6 +665,7 @@ impl<P: Clone + PartialEq + Debug + Hash + Send + Sync + 'static> Component for 
             closed,
             picked_document,
             closed_documents,
+            moved_documents,
             menu,
             item,
             commands,
@@ -795,6 +801,11 @@ impl<P: Clone + Hash + Send + Sync + PartialEq + Debug + 'static> Container for 
                     Some(document) => reported.closed_documents.push(document),
                     None => reported.closed.push(key),
                 },
+                TabEvent::DocumentMoved(key, index) => {
+                    if let Some((panel, document)) = titles.document_of(key) {
+                        reported.moved_documents.push((panel, document, index));
+                    }
+                }
                 TabEvent::Menu(request) => reported.menu = Some(request),
                 TabEvent::TornOff(torn) => reported.torn_off = Some(torn),
                 // The strip's empty room is a handle the group is dragged by; a double click on it minimizes the group.
@@ -833,6 +844,8 @@ enum TabEvent {
     EmptyDouble,
     /// A tab's drag started.
     DragStarted,
+    /// A document's tab was dragged to `index` among its panel's documents.
+    DocumentMoved(PanelKey, usize),
 }
 
 /// The surface a dock's strips lie on with tabs in `look`: its groups' tab strips and its columns' bars.
@@ -881,7 +894,7 @@ struct StripTab<'t> {
     swatch: Option<Option<craft_theme::Srgba>>,
     closes: bool,
     count: Option<usize>,
-    /// A document's tab: it is not dragged.
+    /// A document's tab: it is dragged only among its panel's documents, to change their order.
     document: bool,
 }
 
@@ -950,10 +963,17 @@ fn tab_row<P: Clone + PartialEq + Debug + Hash + Send + Sync + 'static>(row: &mu
         // Group, column and icon drags name what they move inside the drop region; a tab drag does the same.
         .drag_preview(crate::contract::RowPreview::Named)
         .can_close(move |key: &PanelKey| tabs.iter().any(|tab| &tab.key == key && tab.closes))
-        .can_drag(move |key: &PanelKey| tabs.iter().any(|tab| &tab.key == key && !tab.document))
+        .can_drag(move |key: &PanelKey| tabs.iter().any(|tab| &tab.key == key))
         .drag_payload(move |drag: &ListDrag<PanelKey>| {
             (!documents.contains(&drag.grabbed)).then_some(PanelDrag { panel: drag.grabbed, from, source: None, started: None })
         });
+    // A panel's document tabs reorder within that panel's documents; the dock reports the move and the host reorders its
+    // spec. Panel tabs keep moving through the dock's tab spots.
+    if tabs.iter().any(|tab| tab.document) {
+        strip = strip
+            .reorder(crate::contract::ReorderRule::new())
+            .accepts(move |drag: &ListDrag<PanelKey>, _, insert| document_spot(panels, tabs, &drag.keys, insert).is_some());
+    }
     if row.wheel_selects {
         strip = strip.wheel_selects();
     }
@@ -983,10 +1003,23 @@ fn tab_row<P: Clone + PartialEq + Debug + Hash + Send + Sync + 'static>(row: &mu
         }
     });
     for event in strip.response.events {
-        if let crate::contract::CollectionEvent::Selection { change: craft_behavior::SelectionChange::Set(keys), .. } = event
-            && let Some(key) = keys.last()
-        {
-            row.sent.send(TabEvent::Picked(*key));
+        match event {
+            crate::contract::CollectionEvent::Selection { change: craft_behavior::SelectionChange::Set(keys), .. } => {
+                if let Some(key) = keys.last() {
+                    row.sent.send(TabEvent::Picked(*key));
+                }
+            }
+            crate::contract::CollectionEvent::Reorder(edit) => {
+                let done = matches!(edit, craft_behavior::EditEvent::Set { .. } | craft_behavior::EditEvent::Commit { .. });
+                if let (Some(moved), true) = (edit.value(), done) {
+                    // `to` counts the strip's tabs left once the moved one is out; the panel's documents start where
+                    // they started, as the moved one was among them.
+                    if let Some((start, _)) = document_spot(panels, tabs, &moved.keys, moved.to) {
+                        row.sent.send(TabEvent::DocumentMoved(moved.key, moved.to.saturating_sub(start)));
+                    }
+                }
+            }
+            _ => {}
         }
     }
     if let Some(dock) = row.dock {
@@ -1014,6 +1047,19 @@ fn tab_row<P: Clone + PartialEq + Debug + Hash + Send + Sync + 'static>(row: &mu
         row.sent.send(TabEvent::EmptyDouble);
     }
     (strip.response.response.id, strip.tab_rects, strip.overflow)
+}
+
+/// Where a drag of `keys` may land at strip position `insert`: only one panel's document tabs move, and only among
+/// that panel's documents. The panel's first document's place in the strip, and its number of documents.
+fn document_spot(panels: &[PanelTitle], tabs: &[StripTab<'_>], keys: &[PanelKey], insert: usize) -> Option<(usize, usize)> {
+    let first = keys.first()?;
+    let owner = panels.iter().find(|panel| panel.documents.iter().any(|document| panel.document_key(document.id) == *first))?;
+    let own: Vec<PanelKey> = owner.documents.iter().map(|document| owner.document_key(document.id)).collect();
+    if !keys.iter().all(|key| own.contains(key)) {
+        return None;
+    }
+    let start = tabs.iter().position(|tab| own.contains(&tab.key))?;
+    (start..=start + own.len()).contains(&insert).then_some((start, own.len()))
 }
 
 /// Registers the tab insertion spots of a group: the half of each shown tab nearer the start edge inserts before
